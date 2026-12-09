@@ -1,36 +1,81 @@
 import { createSupplyProfileStore } from "../../_shared/supply-store.js";
-import { adminError, requireSupplyAdmin } from "../../_shared/supply-admin.js";
+import { adminError, readJson, requireSupplyAdmin, SupplyAdminError } from "../../_shared/supply-admin.js";
 import { json } from "../../_shared/molit.js";
 import { onRequestGet as calculateSupplyProfile } from "../supply-profile.js";
 
 const MAX_RETRIES_PER_RUN = 10;
+const REVIEW_STATUSES = new Set(["open", "manual-active"]);
 
 export async function onRequestPost({ request, env }) {
+  let stage = "request";
   try {
     requireSupplyAdmin(request, env);
-    const store = await createSupplyProfileStore(env);
-    const before = await store.listReviewCases();
-    const retryResults = [];
-    for (const item of before.filter((caseItem) => ["open", "manual-active"].includes(caseItem.status)).slice(0, MAX_RETRIES_PER_RUN)) {
-      const retryRequest = buildRetryRequest(request.url, item);
-      if (!retryRequest) continue;
-      await store.noteAutoRetry(item.complexKey);
-      const response = await calculateSupplyProfile({ request: retryRequest, env });
-      const payload = await response.clone().json().catch(() => ({}));
-      if (item.status === "manual-active" && payload.status === "ready" && payload.profile) {
-        const comparison = compareProfiles(item.manualProfile?.profile, payload.profile);
-        if (comparison.matches) await store.promoteAutomaticProfile(item.complexKey, payload.profile);
-        else await store.noteAutomaticDifference(item.complexKey, comparison);
-        retryResults.push({ complexKey: item.complexKey, status: response.status, promotion: comparison.matches ? "auto-promoted" : "manual-kept" });
-      } else {
-        retryResults.push({ complexKey: item.complexKey, status: response.status });
-      }
+    const body = await readJson(request);
+    const action = body?.action;
+    if (!["list", "retry", "notify"].includes(action)) {
+      throw new SupplyAdminError("지원하지 않는 유지보수 작업입니다.");
     }
-    const cases = await store.listReviewCases();
-    const digest = buildDigest(cases, retryResults);
-    const sent = await sendTeamsDigest(env, digest);
-    return json({ ok: true, sent, digest, retryResults });
-  } catch (error) { return adminError(error); }
+    stage = action;
+    if (!env.SUPPLY_DB) return maintenanceFailure(stage, "SUPPLY_DB_NOT_CONFIGURED");
+    const store = await createSupplyProfileStore(env);
+    if (action === "list") {
+      const complexKeys = await store.listMaintenanceRetryKeys(MAX_RETRIES_PER_RUN);
+      return json({ ok: true, complexKeys });
+    }
+    if (action === "retry") {
+      return await retryComplex(request.url, env, store, body.complexKey);
+    }
+    const { retryCount } = body;
+    if (!Number.isInteger(retryCount) || retryCount < 0 || retryCount > MAX_RETRIES_PER_RUN) {
+      throw new SupplyAdminError("유효한 자동 재시도 건수가 필요합니다.");
+    }
+    const digest = await store.getMaintenanceReviewSummary();
+    digest.generatedAt = new Date().toISOString();
+    digest.retryCount = retryCount;
+    stage = "teams";
+    const response = await sendTeamsDigest(env, digest);
+    if (response && !response.ok) return maintenanceFailure(stage, "TEAMS_HTTP_ERROR", response.status);
+    return json({ ok: true, sent: Boolean(response), digest });
+  } catch (error) {
+    if (error instanceof SupplyAdminError) return adminError(error);
+    const fallback = stage === "teams" ? "TEAMS_REQUEST_ERROR" : "MAINTENANCE_ERROR";
+    const code = failureCode(error?.message, fallback);
+    console.error("Supply maintenance failed", { stage, code });
+    return maintenanceFailure(stage, code);
+  }
+}
+
+async function retryComplex(baseUrl, env, store, complexKey) {
+  if (typeof complexKey !== "string" || !complexKey.trim()) {
+    throw new SupplyAdminError("complexKey가 필요합니다.");
+  }
+  const item = await store.getMaintenanceReviewCase(complexKey);
+  if (!item || !REVIEW_STATUSES.has(item.status)) return json({ ok: true, attempted: false });
+  const request = buildRetryRequest(baseUrl, item);
+  if (!request) return json({ ok: true, attempted: false });
+  await store.noteAutoRetry(complexKey);
+  const response = await calculateSupplyProfile({ request, env });
+  const payload = await response.json();
+  if (!response.ok && !(response.status === 502 && payload.status === "failed")) {
+    const code = failureCode(payload.error, "CALCULATION_ERROR");
+    return maintenanceFailure("retry", code, response.status);
+  }
+  const result = { ok: true, attempted: true, status: response.status };
+  if (item.status === "manual-active" && payload.status === "ready" && payload.profile) {
+    const comparison = compareProfiles(item.manualProfile?.profile, payload.profile);
+    if (comparison.matches) await store.promoteAutomaticProfile(complexKey, payload.profile);
+    else await store.noteAutomaticDifference(complexKey, comparison);
+    result.promotion = comparison.matches ? "auto-promoted" : "manual-kept";
+  }
+  return json(result);
+}
+
+function maintenanceFailure(stage, code, upstreamStatus) {
+  return json({ ok: false, stage, code, upstreamStatus }, { status: 500 });
+}
+
+function failureCode(message, fallback) {
+  return /too many (?:api requests|subrequests)/i.test(message || "") ? "SUBREQUEST_LIMIT" : fallback;
 }
 
 function buildRetryRequest(baseUrl, item) {
@@ -39,7 +84,7 @@ function buildRetryRequest(baseUrl, item) {
   const metadata = record.metadata || item.request?.metadata || {};
   if (!source.sigunguCd || !source.bjdongCd || !source.bun || !source.ji) return null;
   const url = new URL("/api/supply-profile", baseUrl);
-  const values = { complexKey: item.complexKey, ...source, ...metadata, retry: "1", maintenance: "1" };
+  const values = { ...source, ...metadata, complexKey: item.complexKey, retry: "1", maintenance: "1" };
   Object.entries(values).forEach(([key, value]) => { if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value)); });
   return new Request(url, { headers: { "x-supply-maintenance": "1" } });
 }
@@ -58,19 +103,9 @@ function compareProfiles(manual, automatic) {
   return { matches: differences.every((item) => item.supplyDifference <= 0.5), reason: "supply-area-difference", differences };
 }
 
-function buildDigest(cases, retryResults) {
-  const open = cases.filter((item) => item.status === "open");
-  const manual = cases.filter((item) => item.status === "manual-active");
-  const sample = open.slice(0, 8).map((item) => {
-    const metadata = item.request?.metadata || item.record?.metadata || {};
-    return `${metadata.complexName || item.complexKey} · ${item.reasonCode || "UNKNOWN"}`;
-  });
-  return { generatedAt: new Date().toISOString(), openCount: open.length, manualCount: manual.length, retryCount: retryResults.length, sample };
-}
-
 async function sendTeamsDigest(env, digest) {
   const webhook = String(env?.TEAMS_WEBHOOK_URL || "");
-  if (!webhook) return false;
+  if (!webhook) return null;
   const reviewUrl = "https://apt-price-viewer.pages.dev/admin.html";
   const body = {
     type: "message",
@@ -89,7 +124,10 @@ async function sendTeamsDigest(env, digest) {
       },
     }],
   };
-  const response = await fetch(webhook, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  if (!response.ok) throw new Error(`Teams 알림 전송 실패 (HTTP ${response.status})`);
-  return true;
+  return fetch(webhook, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
 }
