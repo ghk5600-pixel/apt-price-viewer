@@ -8,15 +8,71 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: supply-review-maintenance
+  cancel-in-progress: false
+
 jobs:
   retry-and-notify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Retry failed supply calculations and send Teams digest
         env:
           SUPPLY_ADMIN_TOKEN: ${{ secrets.SUPPLY_ADMIN_TOKEN }}
         run: |
-          test -n "$SUPPLY_ADMIN_TOKEN"
-          curl --fail --silent --show-error --request POST \
-            --header "x-supply-admin-token: $SUPPLY_ADMIN_TOKEN" \
-            https://apt-price-viewer.pages.dev/api/admin/supply-maintenance
+          set -euo pipefail
+          if [[ -z "$SUPPLY_ADMIN_TOKEN" ]]; then
+            echo '::error::SUPPLY_ADMIN_TOKEN is missing.'
+            exit 1
+          fi
+
+          response_file=$(mktemp)
+          trap 'rm -f "$response_file"' EXIT
+          maintenance_request() {
+            local stage=$1 body=$2 http_status details
+            if ! http_status=$(curl --silent --show-error --max-time 60 \
+              --output "$response_file" --write-out '%{http_code}' \
+              --header "x-supply-admin-token: $SUPPLY_ADMIN_TOKEN" \
+              --header 'content-type: application/json' --data "$body" \
+              https://apt-price-viewer.pages.dev/api/admin/supply-maintenance); then
+              echo "::error::Supply maintenance $stage request failed." >&2
+              return 1
+            fi
+            if [[ "$http_status" != 200 ]] || ! jq -e '.ok == true' "$response_file" >/dev/null 2>&1; then
+              details=$(jq -c 'select(type == "object") | {
+                stage: ([.stage | strings | select(test("^(list|retry|notify|teams)$"))][0]),
+                code: ([.code | strings | select(test("^[A-Z_]{1,40}$"))][0]),
+                upstreamStatus: ([.upstreamStatus | numbers][0])
+              } | with_entries(select(.value != null))' "$response_file" 2>/dev/null) || details=''
+              echo "::error::Supply maintenance $stage failed (HTTP $http_status). $details" >&2
+              return 1
+            fi
+          }
+
+          maintenance_request list '{"action":"list"}'
+          if ! complex_keys=$(jq -ec '.complexKeys | select(type == "array" and length <= 10 and all(.[]; type == "string"))' "$response_file"); then
+            echo '::error::Supply maintenance list response is invalid.'
+            exit 1
+          fi
+
+          retry_count=0
+          failed=0
+          while IFS= read -r request_body; do
+            complex_key=$(jq -c '.complexKey' <<< "$request_body")
+            if maintenance_request "retry $complex_key" "$request_body"; then
+              if jq -e '.attempted == true' "$response_file" >/dev/null; then
+                retry_count=$((retry_count + 1))
+                jq -c --argjson key "$complex_key" '{complexKey: $key, status, promotion}' "$response_file"
+              fi
+            else
+              failed=1
+            fi
+          done < <(jq -c '.[] | {action: "retry", complexKey: .}' <<< "$complex_keys")
+
+          if maintenance_request notify "{\"action\":\"notify\",\"retryCount\":$retry_count}"; then
+            jq -c '{sent, digest: (.digest | {openCount, manualCount, retryCount})}' "$response_file"
+          else
+            failed=1
+          fi
+          exit "$failed"

@@ -259,6 +259,49 @@ function createD1Store(db) {
         events: eventsByKey.get(row.complex_key) || [],
       }));
     },
+    async listMaintenanceRetryKeys(limit) {
+      const { results = [] } = await db.prepare(
+        `SELECT complex_key FROM ${CASE_TABLE_NAME}
+         WHERE status IN ('open', 'manual-active')
+         ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, last_detected_at DESC, complex_key
+         LIMIT ?1`
+      ).bind(limit).all();
+      return results.map((row) => row.complex_key);
+    },
+    async getMaintenanceReviewCase(complexKey) {
+      const row = await db.prepare(
+        `SELECT c.status, c.request_json, c.record_json, m.profile_json AS manual_profile_json
+         FROM ${CASE_TABLE_NAME} c
+         LEFT JOIN ${MANUAL_TABLE_NAME} m ON m.complex_key = c.complex_key
+         WHERE c.complex_key = ?1`
+      ).bind(complexKey).first();
+      if (!row) return null;
+      return {
+        complexKey,
+        status: row.status,
+        request: parseRecord(row.request_json),
+        record: parseRecord(row.record_json),
+        manualProfile: parseRecord(row.manual_profile_json),
+      };
+    },
+    async getMaintenanceReviewSummary() {
+      const { results: counts = [] } = await db.prepare(
+        `SELECT status, COUNT(*) AS count FROM ${CASE_TABLE_NAME}
+         WHERE status IN ('open', 'manual-active') GROUP BY status`
+      ).all();
+      const { results: sampleRows = [] } = await db.prepare(
+        `SELECT complex_key, reason_code, request_json, record_json FROM ${CASE_TABLE_NAME}
+         WHERE status = 'open' ORDER BY last_detected_at DESC, complex_key LIMIT 8`
+      ).all();
+      return {
+        openCount: counts.find((row) => row.status === "open")?.count || 0,
+        manualCount: counts.find((row) => row.status === "manual-active")?.count || 0,
+        sample: sampleRows.map((row) => {
+          const metadata = parseRecord(row.request_json)?.metadata || parseRecord(row.record_json)?.metadata;
+          return `${metadata?.complexName || row.complex_key} · ${row.reason_code || "UNKNOWN"}`;
+        }),
+      };
+    },
     async noteAutoRetry(complexKey) {
       const now = new Date().toISOString();
       await db.prepare(`UPDATE ${CASE_TABLE_NAME} SET last_auto_retry_at = ?2, updated_at = ?2 WHERE complex_key = ?1`).bind(complexKey, now).run();
